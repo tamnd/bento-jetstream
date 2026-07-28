@@ -38,7 +38,7 @@ if (JetStreamParams.forceGC && typeof globalThis.gc === "undefined") {
     console.warn("Force-gc is set, but globalThis.gc() is not available.");
 }
 
-if (!isInBrowser && JetStreamParams.prefetchResources) {
+if (!isInBrowser && JetStreamParams.prefetchResources && !isBento) {
     // Use the wasm compiled zlib as a polyfill when decompression stream is
     // not available in JS shells.
     load("./wasm/zlib/shell.js");
@@ -46,6 +46,11 @@ if (!isInBrowser && JetStreamParams.prefetchResources) {
     // Load a polyfill for TextEncoder/TextDecoder in shells. Used when
     // decompressing a prefetched resource and converting it to text.
     load("./utils/polyfills/fast-text-encoding/1.0.3/text.js");
+} else if (isBento) {
+    // Neither of those is loadable or needed here. The zlib polyfill is a
+    // WebAssembly module and bento has no WebAssembly, so ShellFileLoader takes
+    // its own branch for the three compressed resources; TextDecoder bento has
+    // already.
 }
 
 // Used for the promise representing the current benchmark run.
@@ -176,6 +181,15 @@ class ShellFileLoader {
         }
 
         let contents;
+        if (compressed && isBento) {
+            // Inflating in-tree needs the WebAssembly zlib, which bento cannot
+            // load. `npm run decompress` leaves an uncompressed sibling next to
+            // each .z file, and bento-cli.js refuses to start without them, so
+            // read that instead. Same bytes, just already inflated.
+            contents = readFile(uncompressedName(url));
+            this.requests.set(url, contents);
+            return contents;
+        }
         if (compressed) {
             const compressedBytes = new Int8Array(read(url, "binary"));
             const decompressedBytes = zlib.decompress(compressedBytes);
@@ -517,7 +531,10 @@ class Driver {
 
     async prefetchResources() {
         if (!isInBrowser) {
-            if (JetStreamParams.prefetchResources) {
+            // bento has no WebAssembly, so the zlib module is neither loaded
+            // nor needed: its two callers take an isBento branch that reads the
+            // uncompressed sibling of each .z file instead.
+            if (JetStreamParams.prefetchResources && !isBento) {
                 await zlib.initialize();
             }
             for (const benchmark of this.benchmarks)
@@ -779,7 +796,9 @@ class ShellScripts extends Scripts {
             globalObject = newGlobal();
             globalObject.loadString = globalObject.evaluate;
             globalObject.readFile = globalObject.readRelativeToScript;
-        } else
+        } else if (isBento)
+            return this.runInScope();
+        else
             globalObject = runString("");
 
         // Expose console copy in the realm so we don't accidentally modify
@@ -809,6 +828,53 @@ class ShellScripts extends Scripts {
             globalObject.loadString(script);
 
         return isD8 ? realm : globalObject;
+    }
+
+    // The bento path, standing in for the fresh global the other three hosts get
+    // from Realm.createAllowCrossRealmAccess, newGlobal or runString. bento has
+    // no realms and no vm module, so there is no way to ask it for a second
+    // global object. What it can do is give the payload a scope of its own: the
+    // scripts that would have been evaluated one after another in that global
+    // are joined into a single function body and run once, so their declarations
+    // share a scope with each other and with nothing else, and that scope goes
+    // away when the benchmark finishes.
+    //
+    // The names the other hosts assign onto the fresh global are passed in as
+    // parameters instead, which is the same visibility from the payload's side.
+    // `this` stays globalThis, because payloads wrapped as UMD modules hand it
+    // to their factory and expect the real global back.
+    //
+    // Two things this does not reproduce, both recorded in bento-blockers.md: a
+    // benchmark gets fresh builtins nowhere, so anything one benchmark patches
+    // onto Array.prototype is still there for the next one; and an assignment to
+    // an undeclared name still lands on the real global rather than dying with
+    // the scope.
+    runInScope() {
+        const scope = {
+            console: Object.assign({}, console),
+            top: { currentResolve, currentReject },
+            performance,
+            readFile,
+            read,
+            print,
+            printErr,
+        };
+        scope.self = scope;
+        scope.loadString = (text) => (0, eval)(text);
+        if (JetStreamParams.prefetchResources) {
+            scope.ShellTextDecoder = TextDecoder;
+            scope.ShellPrefetchedResources = this.prefetchedResources;
+        }
+
+        const names = Object.keys(scope);
+        let runner;
+        try {
+            runner = new Function(...names, this.scripts.join("\n;\n"));
+        } catch (e) {
+            throw new Error(`Could not parse the payload of this benchmark: ${e}`);
+        }
+        runner.call(globalThis, ...names.map((name) => scope[name]));
+        return scope;
     }
 
     addPrefetchedResources(prefetchedResources) {
@@ -1222,8 +1288,9 @@ class Benchmark {
             }
 
             if (JetStreamParams.prefetchResources) {
-                let bytes = new Int8Array(read(resource, "binary"));
-                if (compressed) {
+                const path = compressed && isBento ? uncompressedName(resource) : resource;
+                let bytes = new Int8Array(read(path, "binary"));
+                if (compressed && !isBento) {
                     bytes = zlib.decompress(bytes);
                 }
                 this._shellPrefetchedResources[resource] = bytes;

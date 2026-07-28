@@ -20,6 +20,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { Buffer } = require("buffer");
 
 const ROOT = __dirname;
 
@@ -54,9 +55,43 @@ if (typeof Error.captureStackTrace !== "function") {
 
 const argv = process.argv.slice(2).filter((arg) => arg !== "--");
 
+// Two flags of our own, kept off cli.js's table because that table is upstream's
+// and its Params object rejects a key it does not know. They drive the AOT path,
+// which runs a benchmark as a native binary compiled by `bento build` instead of
+// on the interpreter, in three passes:
+//
+//     bento run bento-cli.js --bento-emit-payload=DIR ...    # pass 1, writes DIR/<name>.js
+//     bento build DIR/<name>.js -o BIN/<name> && BIN/<name>  # pass 2, compiles and runs
+//     bento run bento-cli.js --bento-aot-results=DIR ...     # pass 3, scores
+//
+// Passes 1 and 3 are bookkeeping and are not measured. Pass 2 is the measurement,
+// and nothing about it touches the interpreter: the timing calls are inside the
+// compiled program. aot-run.sh drives all three.
+globalThis.bentoEmitPayload = takeFlag("--bento-emit-payload=");
+globalThis.bentoAOTResults = takeFlag("--bento-aot-results=");
+globalThis.bentoWriteFile = (file, text) => fs.writeFileSync(file, text);
+globalThis.bentoReadFile = (file) => fs.readFileSync(file, "utf8");
+globalThis.bentoJoinPath = (dir, base) => path.join(dir, base);
+// A Wasm benchmark's prefetched resources run to megabytes, and base64 written in
+// JavaScript over that much data is minutes of interpreter time per benchmark.
+// Buffer does it in Go.
+globalThis.bentoBase64 = (bytes) => Buffer.from(bytes.buffer ?? bytes).toString("base64");
+
+if (globalThis.bentoEmitPayload)
+    fs.mkdirSync(globalThis.bentoEmitPayload, { recursive: true });
+
+function takeFlag(prefix) {
+    const at = argv.findIndex((arg) => arg.startsWith(prefix));
+    if (at < 0)
+        return null;
+    const value = argv[at].slice(prefix.length);
+    argv.splice(at, 1);
+    return value;
+}
+
 // Three resources ship compressed, and inflating them in-tree needs the
 // WebAssembly build of zlib that bento cannot load. The driver's bento branch
-// reads the uncompressed sibling that `npm run decompress` leaves instead, so
+// reads the uncompressed sibling that bento-decompress.js leaves instead, so
 // check for those here and say so plainly rather than failing later inside a
 // benchmark.
 //
@@ -72,10 +107,10 @@ if (missing.length) {
     console.error("These resources are only in the tree compressed:");
     for (const file of missing) console.error("    " + file);
     console.error("");
-    console.error("Inflating them needs a WebAssembly zlib that bento cannot load, so run");
-    console.error("the suite's own decompress step once, with a runtime that can:");
+    console.error("The driver's in-tree path inflates them with a WebAssembly build of zlib");
+    console.error("that bento cannot load, but node:zlib can, so bento does it itself:");
     console.error("");
-    console.error("    npm run decompress");
+    console.error("    bento run bento-decompress.js");
     process.exit(1);
 }
 

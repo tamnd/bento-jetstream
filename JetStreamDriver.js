@@ -899,6 +899,11 @@ class ShellScripts extends Scripts {
     // Array.prototype.toJSONString, and regex-dna, which runs after it in the
     // same group, walks an array with for-in and reports one line too many.
     runInScope() {
+        if (globalThis.bentoEmitPayload)
+            return this.emitPayload();
+        if (globalThis.bentoAOTResults)
+            return this.replayAOTResults();
+
         ShellScripts.resetIntrinsics();
 
         const scope = {
@@ -926,6 +931,117 @@ class ShellScripts extends Scripts {
         }
         runner.call(globalThis, ...names.map((name) => scope[name]));
         return scope;
+    }
+
+    // Pass 1 of the AOT path. The payload that runInScope would have handed to
+    // new Function is written out as a standalone program instead, with the names
+    // the fresh global would have carried declared at its top rather than passed
+    // in as parameters, because a compiled program has no caller to pass them.
+    //
+    // Nothing here is measured. The driver still needs a result to finish the
+    // benchmark and move on, so it gets one iteration's worth of a sentinel, and
+    // pass 1's scores are discarded by the caller.
+    emitPayload() {
+        const file = bentoJoinPath(globalThis.bentoEmitPayload, `${this.benchmarkName}.js`);
+        bentoWriteFile(file, ShellScripts.aotPreamble(this.prefetchedResources) + this.scripts.join("\n;\n") + "\n");
+        currentResolve(new Array(this.benchmarkIterations ?? 1).fill(1));
+        return {};
+    }
+
+    // Pass 3 of the AOT path. The compiled program already ran and printed its
+    // results; this hands them to the driver exactly where the payload would have,
+    // so every score, every geomean and the overall number come out of the same
+    // code that scores an interpreted run.
+    replayAOTResults() {
+        const file = bentoJoinPath(globalThis.bentoAOTResults, `${this.benchmarkName}.json`);
+        let results;
+        try {
+            results = JSON.parse(bentoReadFile(file));
+        } catch (e) {
+            currentReject(new Error(`No AOT results for ${this.benchmarkName}: ${e}`));
+            return {};
+        }
+        if (!Array.isArray(results))
+            currentReject(new Error(`AOT results for ${this.benchmarkName} are not an array of iteration times`));
+        else
+            currentResolve(results);
+        return {};
+    }
+
+    // The head of an emitted payload. It stands in for the fresh global: the
+    // driver assigns these names onto that global, and a compiled program has no
+    // one to assign them, so they are declared here.
+    //
+    // readFile and read throw rather than reading, because a compiled program has
+    // no shell reader and prefetching is on, so the file contents a benchmark
+    // would have read are already inlined above. A benchmark that reaches them
+    // anyway is one this path does not cover yet, and it should say so.
+    static aotPreamble(prefetchedResources) {
+        const resources = Object.entries(prefetchedResources ?? {});
+        let head = `// Emitted by JetStreamDriver.js for \`bento build\`. Not meant to be read.
+// Running the compiled program prints one line, JETSTREAM_RESULTS followed by the
+// iteration times as JSON, which the driver reads back with --bento-aot-results.
+var top = {
+    currentResolve: function (results) {
+        console.log("JETSTREAM_RESULTS " + JSON.stringify(Array.prototype.slice.call(results)));
+    },
+    currentReject: function (error) {
+        console.error("JETSTREAM_ERROR " + (error && error.stack ? error.stack : error));
+    },
+};
+var self = globalThis;
+var print = function () { console.log(Array.prototype.join.call(arguments, " ")); };
+var printErr = function () { console.error(Array.prototype.join.call(arguments, " ")); };
+var readFile = function (file) { throw new Error("readFile(" + file + ") in a compiled payload: this benchmark reads a file at run time, which the AOT path does not carry yet"); };
+var read = readFile;
+var loadString = function () { throw new Error("loadString in a compiled payload: the AOT path has no eval"); };
+`;
+        if (!JetStreamParams.prefetchResources)
+            return head;
+        head += "var ShellTextDecoder = TextDecoder;\n";
+        if (!resources.length)
+            return head + "var ShellPrefetchedResources = {};\n";
+        // The resources are binary, and the payload is source, so they ride in as
+        // base64 with a decoder that depends on nothing: atob and Buffer are not
+        // part of the surface a compiled program is guaranteed to have.
+        head += `var __bentoB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function __bentoDecode(text) {
+    var clean = text.replace(/=+$/, "");
+    var out = new Uint8Array((clean.length * 3) >> 2);
+    var acc = 0, bits = 0, at = 0;
+    for (var i = 0; i < clean.length; i++) {
+        acc = (acc << 6) | __bentoB64.indexOf(clean.charAt(i));
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[at++] = (acc >> bits) & 0xff;
+        }
+    }
+    return out;
+}
+var ShellPrefetchedResources = {};
+`;
+        for (const [file, bytes] of resources)
+            head += `ShellPrefetchedResources[${JSON.stringify(file)}] = __bentoDecode(${JSON.stringify(ShellScripts.toBase64(bytes))});\n`;
+        return head;
+    }
+
+    // The host encoder when there is one, because a Wasm benchmark's resources run
+    // to megabytes and encoding that in JavaScript on the interpreter is minutes.
+    static toBase64(bytes) {
+        const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer ?? bytes);
+        if (typeof globalThis.bentoBase64 === "function")
+            return globalThis.bentoBase64(view);
+        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let out = "";
+        for (let i = 0; i < view.length; i += 3) {
+            const a = view[i], b = view[i + 1], c = view[i + 2];
+            out += alphabet[a >> 2];
+            out += alphabet[((a & 3) << 4) | ((b ?? 0) >> 4)];
+            out += b === undefined ? "=" : alphabet[((b & 15) << 2) | ((c ?? 0) >> 6)];
+            out += c === undefined ? "=" : alphabet[c & 63];
+        }
+        return out;
     }
 
     addPrefetchedResources(prefetchedResources) {
@@ -1197,6 +1313,10 @@ class Benchmark {
         const scripts = isInBrowser ? 
                 new BrowserScripts(this._preloadBlobData) :
                 new ShellScripts(this._preloadBlobData);
+        // The AOT path names the payload and the results file after the benchmark,
+        // and Scripts does not otherwise need to know which one it is carrying.
+        scripts.benchmarkName = this.name;
+        scripts.benchmarkIterations = this.iterations;
 
         if (this._deterministicRandom)
             scripts.addDeterministicRandom()

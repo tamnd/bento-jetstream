@@ -134,13 +134,26 @@ run_one() {
 #     bento run bento-cli.js -- --bento-aot-results=<the .aot dirs' results>
 #
 # which is a whole-run step, not a per-benchmark one.
+#
+# Scratch, not cache. A payload runs to megabytes and a compiled binary to tens
+# of them, and keeping 85 of each would put gigabytes next to results that are a
+# few hundred bytes apiece. Both are reproducible from the cached verdict and the
+# log, so the wrapper drops the directory whichever of the five ways the attempt
+# below ends. A RETURN trap would do the same in one line but outlives the
+# function that set it, and would then fire on every later return.
 run_one_aot() {
+    local work=${2%.json}.aot
+    aot_attempt "$@"
+    local rc=$?
+    rm -rf "$work"
+    return $rc
+}
+
+aot_attempt() {
     local test=$1 out=$2
     local work=${out%.json}.aot
     local log=${out%.json}.log
     rm -rf "$work"; mkdir -p "$work"
-
-    [ -n "${BENTO_MODULE_ROOT:-}" ] || die "bento-aot needs BENTO_MODULE_ROOT set to a checkout of github.com/tamnd/bento"
 
     local begin
     begin=$(date +%s)
@@ -160,16 +173,16 @@ run_one_aot() {
     fi
 
     begin=$(date +%s)
-    timeout -s KILL "$LIMIT" "$work/bin" > "$work/run.log" 2>&1
+    timeout -s KILL "$LIMIT" "$work/bin" > "${out%.json}.run.log" 2>&1
     local rc=$? dur=$(( $(date +%s) - begin ))
     local line
-    line=$(grep -m1 '^JETSTREAM_RESULTS ' "$work/run.log")
+    line=$(grep -m1 '^JETSTREAM_RESULTS ' "${out%.json}.run.log")
     if [ -n "$line" ]; then
         write_result "$out" "$test" OK "" "$dur" "" "${line#JETSTREAM_RESULTS }"
     elif [ "$rc" -eq 137 ]; then
         write_result "$out" "$test" TIMEOUT "" "$dur" "exceeded ${LIMIT}s"
     else
-        write_result "$out" "$test" FAIL "" "$dur" "$(first_failure "$work/run.log")"
+        write_result "$out" "$test" FAIL "" "$dur" "$(first_failure "${out%.json}.run.log")"
     fi
 }
 

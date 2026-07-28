@@ -1021,10 +1021,27 @@ function __bentoDecode(text) {
 }
 var ShellPrefetchedResources = {};
 `;
-        for (const [file, bytes] of resources)
+        for (const [file, bytes] of resources) {
+            const size = bytes.byteLength ?? bytes.length ?? 0;
+            if (size > ShellScripts.AOT_RESOURCE_LIMIT) {
+                // A model or a large module would be tens of megabytes of base64
+                // in the middle of a source file, which costs minutes to write and
+                // gives the compiler a literal it has no reason to be handed. Every
+                // resource over the limit belongs to a Wasm benchmark, and those
+                // stop at the missing WebAssembly object before they read one, so
+                // the payload says what it left out rather than carrying it.
+                head += `Object.defineProperty(ShellPrefetchedResources, ${JSON.stringify(file)}, ` +
+                    `{ enumerable: true, get: function () { throw new Error(${JSON.stringify(`${file} is ${size} bytes and was left out of the compiled payload`)}); } });\n`;
+                continue;
+            }
             head += `ShellPrefetchedResources[${JSON.stringify(file)}] = __bentoDecode(${JSON.stringify(ShellScripts.toBase64(bytes))});\n`;
+        }
         return head;
     }
+
+    // Half a megabyte: large enough for every resource a non-Wasm benchmark asks
+    // for, small enough that emitting one is instant.
+    static AOT_RESOURCE_LIMIT = 512 * 1024;
 
     // The host encoder when there is one, because a Wasm benchmark's resources run
     // to megabytes and encoding that in JavaScript on the interpreter is minutes.

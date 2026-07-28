@@ -830,6 +830,53 @@ class ShellScripts extends Scripts {
         return isD8 ? realm : globalObject;
     }
 
+    // The objects a benchmark is realistically going to extend. Every host but
+    // bento hands the next benchmark a realm with its own copies of these, so
+    // nothing written here is ever seen twice.
+    static POLLUTABLE = [Object, Array, String, Number, Boolean, Function, Date, RegExp, Error, Math, JSON, Promise, Map, Set, WeakMap, WeakSet, Symbol];
+
+    // resetIntrinsics deletes whatever the last benchmark added to the shared
+    // builtins and to the global object. The first call only records what was
+    // there, which is why it runs at the start of a benchmark rather than at the
+    // end of one: by then the driver is fully loaded and its own names are part
+    // of the baseline rather than something to sweep away.
+    //
+    // Only additions are undone. A benchmark that replaces an existing method
+    // leaves the replacement behind, and nothing here can tell that from the
+    // original. That is the part of a fresh realm this cannot stand in for.
+    static resetIntrinsics() {
+        if (!ShellScripts._pristine) {
+            ShellScripts._pristine = ShellScripts.snapshotIntrinsics();
+            return;
+        }
+        for (const [target, names] of ShellScripts._pristine) {
+            for (const name of Object.getOwnPropertyNames(target)) {
+                if (names.has(name))
+                    continue;
+                try {
+                    delete target[name];
+                } catch {
+                    // A non-configurable addition cannot be taken back. Leaving it
+                    // is the only option, and it is what the next benchmark sees.
+                }
+            }
+        }
+    }
+
+    static snapshotIntrinsics() {
+        const snapshot = new Map();
+        const record = (target) => {
+            if (target && !snapshot.has(target))
+                snapshot.set(target, new Set(Object.getOwnPropertyNames(target)));
+        };
+        for (const intrinsic of ShellScripts.POLLUTABLE) {
+            record(intrinsic);
+            record(intrinsic.prototype);
+        }
+        record(globalThis);
+        return snapshot;
+    }
+
     // The bento path, standing in for the fresh global the other three hosts get
     // from Realm.createAllowCrossRealmAccess, newGlobal or runString. bento has
     // no realms and no vm module, so there is no way to ask it for a second
@@ -844,12 +891,16 @@ class ShellScripts extends Scripts {
     // `this` stays globalThis, because payloads wrapped as UMD modules hand it
     // to their factory and expect the real global back.
     //
-    // Two things this does not reproduce, both recorded in bento-blockers.md: a
-    // benchmark gets fresh builtins nowhere, so anything one benchmark patches
-    // onto Array.prototype is still there for the next one; and an assignment to
-    // an undeclared name still lands on the real global rather than dying with
-    // the scope.
+    // What this does not reproduce is recorded in bento-blockers.md: a benchmark
+    // gets fresh builtins nowhere, so a method one benchmark replaces on
+    // Array.prototype is the replaced one for the next. Additions are swept
+    // between runs, see resetIntrinsics, because leaving those in place is not a
+    // theoretical difference: SunSpider's tagcloud assigns
+    // Array.prototype.toJSONString, and regex-dna, which runs after it in the
+    // same group, walks an array with for-in and reports one line too many.
     runInScope() {
+        ShellScripts.resetIntrinsics();
+
         const scope = {
             console: Object.assign({}, console),
             top: { currentResolve, currentReject },

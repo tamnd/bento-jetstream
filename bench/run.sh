@@ -1,0 +1,249 @@
+#!/bin/bash
+#
+# Run JetStream 3 one group at a time, one benchmark per process, and cache every
+# result so a run that is interrupted resumes where it stopped and a run that has
+# nothing new to do costs nothing.
+#
+# A whole default-set sweep on the interpreter is over an hour per engine, which
+# is long enough that a dropped ssh session, a rebuilt binary or a second engine
+# should not mean starting over. So each benchmark's result is written under a key
+# that names everything the result depends on:
+#
+#     cache/<host>/<mode>/<engine>-<engine stamp>-<harness stamp>/<benchmark>.json
+#
+# The engine stamp is the version for a released engine and the binary's own hash
+# for bento, which has no meaningful version string between releases. The harness
+# stamp is a hash of the driver and the entry point, because a change to either
+# changes what is measured. Nothing is ever invalidated: a new bento build gets a
+# new stamp and a fresh directory, and node's results from last week stay valid
+# because node did not change.
+#
+# Usage:
+#     bench/run.sh <engine> [group ...]
+#     bench/run.sh --list
+#     bench/run.sh --status <engine>
+#
+# Engines: bento, bento-aot, node, bun, d8, sm
+# Groups:  a suite tag (octane, sunspider, wasm, ...), a benchmark name, or
+#          "default" for the default set. With no group it runs the default set.
+#
+# Environment:
+#     JS_CACHE     where results live (default: bench/cache)
+#     JS_ITER      iteration count (default: 5)
+#     JS_WORST     worst-case count (default: 2)
+#     JS_TIMEOUT   per-benchmark kill timeout in seconds (default: 300)
+#     JS_FORCE     set to 1 to re-run benchmarks that are already cached
+#
+# The default 5 and 2 are fast mode. Five iterations leaves four after the driver
+# drops the first, so a worst-case count above four would average over undefined
+# and score NaN; that is why both have to come down together, and why fast-mode
+# scores compare against each other and not against published JetStream numbers.
+
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CACHE=${JS_CACHE:-$ROOT/bench/cache}
+ITER=${JS_ITER:-5}
+WORST=${JS_WORST:-2}
+LIMIT=${JS_TIMEOUT:-300}
+FORCE=${JS_FORCE:-0}
+MODE="i${ITER}w${WORST}"
+HOST=$(hostname -s 2>/dev/null || hostname)
+
+die() { echo "bench/run.sh: $*" >&2; exit 2; }
+
+hash_of() {
+    if command -v sha256sum > /dev/null 2>&1; then sha256sum "$@" | sha256sum | cut -c1-12
+    else shasum -a 256 "$@" | shasum -a 256 | cut -c1-12; fi
+}
+
+# What the engine is. A released engine reports a version; bento does not have one
+# between releases, so its binary's hash stands in and changes exactly when the
+# binary does.
+engine_stamp() {
+    case "$1" in
+        bento|bento-aot) hash_of "$(command -v "${BENTO:-bento}")" ;;
+        node) node -v | tr -d 'v' ;;
+        bun) bun -v ;;
+        d8) d8 -e 'print(version())' 2>/dev/null | head -1 | tr -c 'A-Za-z0-9.' '-' ;;
+        sm) js -e 'print(getBuildConfiguration ? version() : "unknown")' 2>/dev/null | head -1 | tr -c 'A-Za-z0-9.' '-' ;;
+        *) die "unknown engine: $1" ;;
+    esac
+}
+
+# What the harness is. The driver decides what runs and how it is timed, and the
+# entry point decides what the host surface looks like, so a change to either is a
+# change to the measurement and has to break the cache.
+harness_stamp() {
+    hash_of "$ROOT/JetStreamDriver.js" "$ROOT/bento-cli.js"
+}
+
+# The benchmark list for a group. A tag goes through the driver's own selection so
+# the groups here are the groups the suite defines, not a second list to maintain.
+group_members() {
+    local group=$1
+    "${BENTO:-bento}" run "$ROOT/bento-cli.js" -- --dump-test-list "--tag=$group" 2>/dev/null \
+        | tr -d ' \r' | grep -v '^$'
+}
+
+# One benchmark, one process. The score is read off the driver's own Overall Score
+# line, which is the same line every engine prints.
+run_one() {
+    local engine=$1 test=$2 out=$3
+    local flags=(--iteration-count="$ITER" --worst-case-count="$WORST")
+    local log=${out%.json}.log
+    local -a cmd
+
+    case "$engine" in
+        bento) cmd=("${BENTO:-bento}" run "$ROOT/bento-cli.js" -- "${flags[@]}" "$test") ;;
+        node)  cmd=(node "$ROOT/bento-cli.js" "${flags[@]}" "$test") ;;
+        bun)   cmd=(bun "$ROOT/bento-cli.js" "${flags[@]}" "$test") ;;
+        d8)    cmd=(d8 "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
+        sm)    cmd=(js "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
+        bento-aot) run_one_aot "$test" "$out"; return ;;
+        *) die "unknown engine: $engine" ;;
+    esac
+
+    local begin
+    begin=$(date +%s)
+    # bento does not stop on SIGTERM, so the kill has to be SIGKILL, and 137 is
+    # how a killed benchmark is told apart from one that failed on its own.
+    ( cd "$ROOT" && timeout -s KILL "$LIMIT" "${cmd[@]}" ) > "$log" 2>&1
+    local rc=$? dur=$(( $(date +%s) - begin ))
+    local score
+    score=$(grep -m1 '^Overall Score' "$log" | awk '{print $3}')
+
+    if [ -n "$score" ] && [ "$score" != "NaN" ]; then
+        write_result "$out" "$test" OK "$score" "$dur" ""
+    elif [ "$rc" -eq 137 ]; then
+        write_result "$out" "$test" TIMEOUT "" "$dur" "exceeded ${LIMIT}s"
+    else
+        write_result "$out" "$test" FAIL "" "$dur" "$(first_failure "$log")"
+    fi
+}
+
+# The AOT path for one benchmark: emit the payload, compile it with `bento build`,
+# run the compiled binary. The interpreter assembles the payload and will score the
+# times afterwards, but neither of those is inside the measured window; the timing
+# calls are in the compiled program.
+#
+# The iteration times are cached rather than scored here. Turning them into the
+# suite's Score, Worst-Score and geomean is the driver's own arithmetic, and it is
+# run over a finished cache in one pass:
+#
+#     bento run bento-cli.js -- --bento-aot-results=<the .aot dirs' results>
+#
+# which is a whole-run step, not a per-benchmark one.
+run_one_aot() {
+    local test=$1 out=$2
+    local work=${out%.json}.aot
+    local log=${out%.json}.log
+    rm -rf "$work"; mkdir -p "$work"
+
+    [ -n "${BENTO_MODULE_ROOT:-}" ] || die "bento-aot needs BENTO_MODULE_ROOT set to a checkout of github.com/tamnd/bento"
+
+    local begin
+    begin=$(date +%s)
+    if ! ( cd "$ROOT" && timeout -s KILL "$LIMIT" "${BENTO:-bento}" run "$ROOT/bento-cli.js" -- \
+            --bento-emit-payload="$work" --iteration-count="$ITER" --worst-case-count="$WORST" "$test" ) > "$log" 2>&1; then
+        write_result "$out" "$test" FAIL "" "$(( $(date +%s) - begin ))" "could not emit a payload"
+        return
+    fi
+    local payload=$work/$test.js
+    [ -f "$payload" ] || { write_result "$out" "$test" FAIL "" "$(( $(date +%s) - begin ))" "no payload was written"; return; }
+
+    if ! "${BENTO:-bento}" build "$payload" -o "$work/bin" >> "$log" 2>&1; then
+        local reason
+        reason=$(tr -d '\n' < "$log" | sed 's/  */ /g; s/.*not yet lowerable ([^)]*): //; s/.*ERROR *//' | cut -c1-200)
+        write_result "$out" "$test" NOLOWER "" "$(( $(date +%s) - begin ))" "$reason"
+        return
+    fi
+
+    begin=$(date +%s)
+    timeout -s KILL "$LIMIT" "$work/bin" > "$work/run.log" 2>&1
+    local rc=$? dur=$(( $(date +%s) - begin ))
+    local line
+    line=$(grep -m1 '^JETSTREAM_RESULTS ' "$work/run.log")
+    if [ -n "$line" ]; then
+        write_result "$out" "$test" OK "" "$dur" "" "${line#JETSTREAM_RESULTS }"
+    elif [ "$rc" -eq 137 ]; then
+        write_result "$out" "$test" TIMEOUT "" "$dur" "exceeded ${LIMIT}s"
+    else
+        write_result "$out" "$test" FAIL "" "$dur" "$(first_failure "$work/run.log")"
+    fi
+}
+
+first_failure() {
+    grep -m1 -iE 'JETSTREAM_ERROR|failed:|error|not defined|is not a|cannot|unsupported|assertion' "$1" \
+        | tr -d '\r' | sed 's/"/'"'"'/g' | cut -c1-200
+}
+
+write_result() {
+    local out=$1 test=$2 status=$3 score=$4 seconds=$5 note=$6 times=${7:-null}
+    printf '{"benchmark":"%s","status":"%s","score":%s,"seconds":%s,"note":"%s","times":%s}\n' \
+        "$test" "$status" "${score:-null}" "${seconds:-null}" "$note" "$times" > "$out"
+}
+
+# ---------------------------------------------------------------------------
+
+case "${1:-}" in
+    ""|--help|-h)
+        sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0 ;;
+    --list)
+        group_members all | sort
+        exit 0 ;;
+    --status)
+        engine=${2:?--status needs an engine}
+        dir=$CACHE/$HOST/$MODE/$engine-$(engine_stamp "$engine")-$(harness_stamp)
+        [ -d "$dir" ] || { echo "nothing cached for $engine at $dir"; exit 0; }
+        echo "$dir"
+        for status in OK FAIL NOLOWER TIMEOUT; do
+            n=$(grep -l "\"status\":\"$status\"" "$dir"/*.json 2>/dev/null | wc -l | tr -d ' ')
+            [ "$n" = 0 ] || printf '  %-8s %s\n' "$status" "$n"
+        done
+        exit 0 ;;
+esac
+
+ENGINE=$1; shift
+# Not GROUPS: bash keeps that name for the caller's group ids and an assignment to
+# it is silently dropped, which leaves a loop running over /etc/group.
+SELECTED=("$@")
+[ ${#SELECTED[@]} -gt 0 ] || SELECTED=(default)
+
+# Checked here rather than inside the loop so a missing setting costs one line
+# instead of one line per benchmark.
+if [ "$ENGINE" = bento-aot ] && [ -z "${BENTO_MODULE_ROOT:-}" ]; then
+    die "bento-aot needs BENTO_MODULE_ROOT set to a checkout of github.com/tamnd/bento; bento build links the runtime out of it"
+fi
+
+DIR=$CACHE/$HOST/$MODE/$ENGINE-$(engine_stamp "$ENGINE")-$(harness_stamp)
+mkdir -p "$DIR"
+echo "cache: $DIR"
+
+for group in "${SELECTED[@]}"; do
+    members=$(group_members "$group")
+    # A group name that matches nothing is taken as a benchmark name, so a single
+    # benchmark can be re-run without inventing a group for it.
+    [ -n "$members" ] || members=$group
+    count=$(echo "$members" | wc -l | tr -d ' ')
+    echo
+    echo "=== $group ($count) ==="
+    while read -r test; do
+        [ -n "$test" ] || continue
+        out=$DIR/$test.json
+        if [ -f "$out" ] && [ "$FORCE" != 1 ]; then
+            printf '%-32s %s\n' "$test" "cached: $(sed 's/.*"status":"\([A-Z]*\)".*/\1/' "$out")"
+            continue
+        fi
+        run_one "$ENGINE" "$test" "$out"
+        status=$(sed 's/.*"status":"\([A-Z]*\)".*/\1/' "$out")
+        score=$(sed 's/.*"score":\([^,]*\).*/\1/' "$out")
+        secs=$(sed 's/.*"seconds":\([^,]*\).*/\1/' "$out")
+        note=$(sed 's/.*"note":"\([^"]*\)".*/\1/' "$out")
+        printf '%-32s %-8s %5ss %s\n' "$test" "$status" "$secs" "${score#null}${note}"
+    done <<< "$members"
+done
+
+echo
+echo "done. bench/run.sh --status $ENGINE for a summary."

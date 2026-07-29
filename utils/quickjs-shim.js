@@ -65,6 +65,21 @@
         std.err.flush();
     };
 
+    // The timers are in os, under the names they already have, and only need the
+    // web calling convention wrapped around them: os.setTimeout passes nothing to
+    // the callback, where the web form forwards any arguments after the delay.
+    // Without these, babylonjs-startup-es6 and jsdom-d3-startup report
+    // "setTimeout is not defined", which reads like an engine limit and is not
+    // one; QuickJS has an event loop and qjs runs it until the timers drain.
+    globalThis.setTimeout = function (handler, delay, ...args) {
+        return os.setTimeout(() => handler(...args), delay | 0);
+    };
+    globalThis.setInterval = function (handler, delay, ...args) {
+        return os.setInterval(() => handler(...args), delay | 0);
+    };
+    globalThis.clearTimeout = os.clearTimeout;
+    globalThis.clearInterval = os.clearInterval;
+
     // scriptArgs[0] is cli.js itself. Every other shell hands the driver the
     // arguments only, so drop it here rather than teaching the parser about it.
     globalThis.arguments = scriptArgs.slice(1);

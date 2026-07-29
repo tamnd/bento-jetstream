@@ -89,11 +89,19 @@ engine_stamp() {
     esac
 }
 
-# What the harness is. The driver decides what runs and how it is timed, and the
-# entry point decides what the host surface looks like, so a change to either is a
+# What the harness is. Every file that decides what runs, how it is timed, or what
+# the host surface looks like is in the stamp, because a change to any of them is a
 # change to the measurement and has to break the cache.
+#
+# There are two entry points and the stamp needs both. Naming only bento's left the
+# three plain shells sharing a cache key across a change that decided whether they
+# ran at all: the fix that declared isBento touched shell-config.js, so every
+# engine's cached FAIL from before it stayed cached and looked like a verdict.
+# A stamp that covers less than the harness does not fail loudly, it serves stale
+# results, which is the one failure mode a cache must not have.
 harness_stamp() {
-    hash_of "$ROOT/JetStreamDriver.js" "$ROOT/bento-cli.js"
+    hash_of "$ROOT/JetStreamDriver.js" "$ROOT/bento-cli.js" "$ROOT/cli.js" \
+        "$ROOT/utils/shell-config.js" "$ROOT/utils/params.js"
 }
 
 # The benchmark list for a group. A tag goes through the driver's own selection so

@@ -21,9 +21,9 @@
 # Usage:
 #     bench/run.sh <engine> [group ...]
 #     bench/run.sh --list
-#     bench/run.sh --status <engine>
+#     bench/run.sh --status <engine> [group]
 #
-# Engines: bento, bento-aot, node, bun, d8, sm
+# Engines: bento, bento-aot, jsc, d8, sm, node, bun
 # Groups:  a suite tag (octane, sunspider, wasm, ...), a benchmark name, or
 #          "default" for the default set. With no group it runs the default set.
 #
@@ -60,13 +60,31 @@ hash_of() {
 # What the engine is. A released engine reports a version; bento does not have one
 # between releases, so its binary's hash stands in and changes exactly when the
 # binary does.
+#
+# The three shells come from jsvu, which records what it installed in a status
+# file, and that file is the version rather than anything the shell prints. Asking
+# the shell does not work uniformly: d8 has version(), this SpiderMonkey build has
+# no such function at all, and jsc's is a build number reached a different way. The
+# status file has all three in one place and is written by the thing that decides
+# what the binary is, so it is both simpler and more accurate than three probes.
+jsvu_version() {
+    local key=$1 v
+    v=$(sed -n "s/.*\"$key\"[^\"]*\"\([^\"]*\)\".*/\1/p" "${JSVU_STATUS:-$HOME/.jsvu/status.json}" 2>/dev/null | head -1)
+    # An engine installed some other way still needs a stamp that moves when the
+    # binary does, so fall back to hashing it rather than collapsing every build
+    # onto one cache key.
+    [ -n "$v" ] || v=$(hash_of "$(command -v "$2")")
+    printf '%s' "$v" | tr -c 'A-Za-z0-9.' '-'
+}
+
 engine_stamp() {
     case "$1" in
         bento|bento-aot) hash_of "$(command -v "${BENTO:-bento}")" ;;
         node) node -v | tr -d 'v' ;;
         bun) bun -v ;;
-        d8) d8 -e 'print(version())' 2>/dev/null | head -1 | tr -c 'A-Za-z0-9.' '-' ;;
-        sm) js -e 'print(getBuildConfiguration ? version() : "unknown")' 2>/dev/null | head -1 | tr -c 'A-Za-z0-9.' '-' ;;
+        d8) jsvu_version v8 d8 ;;
+        sm) jsvu_version spidermonkey js ;;
+        jsc) jsvu_version javascriptcore jsc ;;
         *) die "unknown engine: $1" ;;
     esac
 }
@@ -100,6 +118,7 @@ run_one() {
         bun)   cmd=(bun "$ROOT/bento-cli.js" "${flags[@]}" "$test") ;;
         d8)    cmd=(d8 "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
         sm)    cmd=(js "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
+        jsc)   cmd=(jsc "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
         bento-aot) run_one_aot "$test" "$out"; return ;;
         *) die "unknown engine: $engine" ;;
     esac
@@ -208,6 +227,7 @@ case "${1:-}" in
         exit 0 ;;
     --status)
         engine=${2:?--status needs an engine}
+        group=${3:-default}
         dir=$CACHE/$HOST/$MODE/$engine-$(engine_stamp "$engine")-$(harness_stamp)
         [ -d "$dir" ] || { echo "nothing cached for $engine at $dir"; exit 0; }
         echo "$dir"
@@ -215,6 +235,23 @@ case "${1:-}" in
             n=$(grep -l "\"status\":\"$status\"" "$dir"/*.json 2>/dev/null | wc -l | tr -d ' ')
             [ "$n" = 0 ] || printf '  %-8s %s\n' "$status" "$n"
         done
+        # The estimate, which is the point of caching in the first place: a sweep
+        # that takes hours has to be able to say how many hours are left. Mean
+        # seconds over what is already cached times what is not is a crude model
+        # and the right one, because the cost is dominated by the benchmark's own
+        # iteration budget rather than by which benchmark it is, and because the
+        # sweep is serial so the mean composes by addition.
+        done_n=$(ls "$dir"/*.json 2>/dev/null | wc -l | tr -d ' ')
+        total=$(group_members "$group" | wc -l | tr -d ' ')
+        spent=$(sed 's/.*"seconds":\([0-9]*\).*/\1/' "$dir"/*.json 2>/dev/null | awk '{s+=$1} END {print s+0}')
+        if [ "$done_n" -gt 0 ]; then
+            printf '  %-8s %s of %s in %sm, mean %ss\n' cached "$done_n" "$total" \
+                "$(( spent / 60 ))" "$(( spent / done_n ))"
+            [ "$done_n" -lt "$total" ] && printf '  %-8s ~%sm for the remaining %s\n' left \
+                "$(( (total - done_n) * spent / done_n / 60 ))" "$(( total - done_n ))"
+        else
+            printf '  %-8s 0 of %s, no estimate yet\n' cached "$total"
+        fi
         exit 0 ;;
 esac
 

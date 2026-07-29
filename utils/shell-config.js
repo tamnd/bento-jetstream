@@ -24,6 +24,17 @@
 */
 
 const isInBrowser = false;
+
+// The third host flag, alongside isD8 and isSpiderMonkey below. The driver reads
+// it unguarded in nine places, so it has to be declared everywhere rather than
+// only where it is true, and an undeclared read is a ReferenceError that takes
+// the whole run down before the first benchmark.
+//
+// bento's entry point joins this file, cli.js and the driver into one program and
+// injects its own `var isBento = true` between them. That var hoists above this
+// line, so this assignment writes the same binding bento's line then overwrites,
+// which is the order that leaves both hosts correct.
+globalThis.isBento ??= false;
 if (typeof console == "undefined")
     console = {};
 

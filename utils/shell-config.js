@@ -35,6 +35,14 @@ const isInBrowser = false;
 // line, so this assignment writes the same binding bento's line then overwrites,
 // which is the order that leaves both hosts correct.
 globalThis.isBento ??= false;
+
+// The fourth, set the same way and for the same reason. utils/quickjs-shim.js is
+// passed to qjs with --include, so it runs before this file and its assignment is
+// the one that survives the ??=. QuickJS cannot be told apart by a host function
+// the way d8 and SpiderMonkey can, because it has none; the shim that gives it one
+// is the only thing that knows.
+globalThis.isQuickJS ??= false;
+
 if (typeof console == "undefined")
     console = {};
 
@@ -60,6 +68,14 @@ if (isSpiderMonkey) {
     globalThis.readFile = readRelativeToScript;
     globalThis.arguments = scriptArgs;
 }
+
+// A capability rather than a host. The driver decompresses the three .z resources
+// with a WebAssembly build of zlib, and two hosts here cannot load it: bento has no
+// WebAssembly at all, and neither does QuickJS. Both read the uncompressed sibling
+// that `npm run decompress` leaves behind instead. Asking the question this way
+// keeps the two of them on one path and means the next host without WebAssembly
+// needs no branch of its own.
+const hasWebAssembly = typeof WebAssembly !== "undefined";
 
 if (typeof performance == "undefined")
     performance = {};

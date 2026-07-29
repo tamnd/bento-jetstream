@@ -69,14 +69,6 @@ if (isSpiderMonkey) {
     globalThis.arguments = scriptArgs;
 }
 
-// A capability rather than a host. The driver decompresses the three .z resources
-// with a WebAssembly build of zlib, and two hosts here cannot load it: bento has no
-// WebAssembly at all, and neither does QuickJS. Both read the uncompressed sibling
-// that `npm run decompress` leaves behind instead. Asking the question this way
-// keeps the two of them on one path and means the next host without WebAssembly
-// needs no branch of its own.
-const hasWebAssembly = typeof WebAssembly !== "undefined";
-
 if (typeof performance == "undefined")
     performance = {};
 

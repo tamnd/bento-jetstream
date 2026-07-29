@@ -117,7 +117,12 @@ run_one() {
         node)  cmd=(node "$ROOT/bento-cli.js" "${flags[@]}" "$test") ;;
         bun)   cmd=(bun "$ROOT/bento-cli.js" "${flags[@]}" "$test") ;;
         d8)    cmd=(d8 "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
-        sm)    cmd=(js "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
+        # No -- for SpiderMonkey. d8 and jsc need the separator to stop reading
+        # their own flags, and both drop it before handing the rest over.
+        # SpiderMonkey takes everything after the script path as scriptArgs
+        # already, so the separator survives into cli.js's own parser and it
+        # rejects it as an unknown flag.
+        sm)    cmd=(js "$ROOT/cli.js" "${flags[@]}" "$test") ;;
         jsc)   cmd=(jsc "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
         bento-aot) run_one_aot "$test" "$out"; return ;;
         *) die "unknown engine: $engine" ;;

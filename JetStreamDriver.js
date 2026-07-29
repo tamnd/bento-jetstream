@@ -38,12 +38,27 @@ if (JetStreamParams.forceGC && typeof globalThis.gc === "undefined") {
     console.warn("Force-gc is set, but globalThis.gc() is not available.");
 }
 
+// Whether the WebAssembly build of zlib is usable here, which is what decides how
+// the three compressed resources are read. A host where it is not reads the
+// uncompressed sibling that `npm run decompress` leaves next to each .z file.
+//
+// It is a capability and not a host, because three hosts fail it for two reasons.
+// bento has no WebAssembly and neither does the QuickJS shell. node and bun have
+// it and still cannot use this polyfill: they come in through bento-cli.js, which
+// evaluates every harness file in one indirect eval, and the polyfill's first act
+// is to call require, which is not a name in that scope. isBento is true for all
+// three, which is the whole reason bento-cli.js sets it.
+//
+// This is deliberately computed here rather than next to isD8 in shell-config.js.
+// bento-cli.js joins that file and this one into a single program and puts its
+// `var isBento = true` between them, so the flag is still false while
+// shell-config.js runs and only settles before this line.
+const hasShellZlib = !isBento && typeof WebAssembly !== "undefined";
+
 if (!isInBrowser && JetStreamParams.prefetchResources) {
     // Use the wasm compiled zlib as a polyfill when decompression stream is
-    // not available in JS shells. A host without WebAssembly cannot load it and
-    // does not need it: ShellFileLoader reads the uncompressed sibling of each
-    // .z file instead.
-    if (hasWebAssembly)
+    // not available in JS shells.
+    if (hasShellZlib)
         load("./wasm/zlib/shell.js");
 
     // Load a polyfill for TextEncoder/TextDecoder in shells. Used when
@@ -182,11 +197,11 @@ class ShellFileLoader {
         }
 
         let contents;
-        if (compressed && !hasWebAssembly) {
-            // Inflating in-tree needs the WebAssembly zlib, which neither bento
-            // nor QuickJS can load. `npm run decompress` leaves an uncompressed
-            // sibling next to each .z file, and bento-cli.js refuses to start
-            // without them, so read that instead. Same bytes, already inflated.
+        if (compressed && !hasShellZlib) {
+            // Inflating in-tree needs the WebAssembly zlib. `npm run decompress`
+            // leaves an uncompressed sibling next to each .z file, and
+            // bento-cli.js refuses to start without them, so read that instead.
+            // Same bytes, already inflated.
             contents = readFile(uncompressedName(url));
             this.requests.set(url, contents);
             return contents;
@@ -532,10 +547,10 @@ class Driver {
 
     async prefetchResources() {
         if (!isInBrowser) {
-            // A host without WebAssembly never loaded the zlib module, and does
+            // A host that cannot use the zlib polyfill never loaded it, and does
             // not need it: its two callers read the uncompressed sibling of each
             // .z file instead.
-            if (JetStreamParams.prefetchResources && hasWebAssembly) {
+            if (JetStreamParams.prefetchResources && hasShellZlib) {
                 await zlib.initialize();
             }
             for (const benchmark of this.benchmarks)
@@ -1481,9 +1496,9 @@ class Benchmark {
             }
 
             if (JetStreamParams.prefetchResources) {
-                const path = compressed && !hasWebAssembly ? uncompressedName(resource) : resource;
+                const path = compressed && !hasShellZlib ? uncompressedName(resource) : resource;
                 let bytes = new Int8Array(read(path, "binary"));
-                if (compressed && hasWebAssembly) {
+                if (compressed && hasShellZlib) {
                     bytes = zlib.decompress(bytes);
                 }
                 this._shellPrefetchedResources[resource] = bytes;

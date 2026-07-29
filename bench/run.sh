@@ -20,12 +20,18 @@
 #
 # Usage:
 #     bench/run.sh <engine> [group ...]
+#     bench/run.sh --sweep <engine>,<engine>,... [group ...]
 #     bench/run.sh --list
 #     bench/run.sh --status <engine> [group]
 #
 # Engines: bento, bento-aot, jsc, d8, sm, qjs, node, bun
 # Groups:  a suite tag (octane, sunspider, wasm, ...), a benchmark name, or
 #          "default" for the default set. With no group it runs the default set.
+#
+# --sweep runs every named engine on one benchmark before moving to the next.
+# Prefer it whenever the numbers will be compared: on a shared machine, running
+# each engine to completion in turn hands each of them a different half hour of
+# someone else's load, and interleaving makes that noise common-mode instead.
 #
 # Environment:
 #     JS_CACHE     where results live (default: bench/cache)
@@ -233,9 +239,16 @@ aot_attempt() {
     fi
 }
 
+# The note goes into a JSON string, so the two characters JSON gives a meaning to
+# have to lose it. The quote becomes an apostrophe and the backslash goes, rather
+# than either being escaped, because the note is a human-readable fragment of an
+# error message and not something anything reads back. A note is also the least
+# important field in the record, so it must not be able to cost the record: a
+# refusal naming an Annex B octal escape put a bare \2 in one, and json.load then
+# refused the whole file.
 first_failure() {
     grep -m1 -iE 'JETSTREAM_ERROR|failed:|error|not defined|is not a|cannot|unsupported|assertion' "$1" \
-        | tr -d '\r' | sed 's/"/'"'"'/g' | cut -c1-200
+        | tr -d '\r\\' | sed 's/"/'"'"'/g' | cut -c1-200
 }
 
 write_result() {
@@ -248,7 +261,7 @@ write_result() {
 
 case "${1:-}" in
     ""|--help|-h)
-        sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'
         exit 0 ;;
     --list)
         group_members all | sort
@@ -283,45 +296,80 @@ case "${1:-}" in
         exit 0 ;;
 esac
 
-ENGINE=$1; shift
+# One engine, or several interleaved. `bench/run.sh d8 default` is the first;
+# `bench/run.sh --sweep jsc,d8,sm,qjs default` is the second, and it runs every
+# engine on one benchmark before moving to the next.
+#
+# The interleaving is not a convenience. These machines are shared, and a sweep
+# that runs each engine to completion in turn gives each engine a different half
+# hour of someone else's load. One sweep here had d8 score richards at 330 and
+# then, thirty minutes later under a compile storm, at 24. Interleaving cannot
+# make a loaded machine quiet, but it makes the noise common-mode: every engine
+# sees the same minute, so the ratios between them survive even when the absolute
+# numbers do not.
+if [ "$1" = --sweep ]; then
+    shift
+    IFS=, read -r -a ENGINES <<< "${1:?--sweep needs a comma-separated engine list}"
+    shift
+else
+    ENGINES=("$1"); shift
+fi
+
 # Not GROUPS: bash keeps that name for the caller's group ids and an assignment to
 # it is silently dropped, which leaves a loop running over /etc/group.
 SELECTED=("$@")
 [ ${#SELECTED[@]} -gt 0 ] || SELECTED=(default)
 
-# Checked here rather than inside the loop so a missing setting costs one line
-# instead of one line per benchmark.
-if [ "$ENGINE" = bento-aot ] && [ -z "${BENTO_MODULE_ROOT:-}" ]; then
-    die "bento-aot needs BENTO_MODULE_ROOT set to a checkout of github.com/tamnd/bento; bento build links the runtime out of it"
-fi
+declare -A DIRS
+for engine in "${ENGINES[@]}"; do
+    # Checked here rather than inside the loop so a missing setting costs one line
+    # instead of one line per benchmark.
+    if [ "$engine" = bento-aot ] && [ -z "${BENTO_MODULE_ROOT:-}" ]; then
+        die "bento-aot needs BENTO_MODULE_ROOT set to a checkout of github.com/tamnd/bento; bento build links the runtime out of it"
+    fi
+    DIRS[$engine]=$CACHE/$HOST/$MODE/$engine-$(engine_stamp "$engine")-$(harness_stamp)
+    mkdir -p "${DIRS[$engine]}"
+    echo "cache: ${DIRS[$engine]}"
+done
 
-DIR=$CACHE/$HOST/$MODE/$ENGINE-$(engine_stamp "$ENGINE")-$(harness_stamp)
-mkdir -p "$DIR"
-echo "cache: $DIR"
-
+# The whole work list is built before anything runs, because group_members shells
+# out to the driver once per group and doing that between benchmarks would put an
+# interpreter start-up inside the window the timings are drawn from.
+MEMBERS=()
 for group in "${SELECTED[@]}"; do
     members=$(group_members "$group")
     # A group name that matches nothing is taken as a benchmark name, so a single
     # benchmark can be re-run without inventing a group for it.
     [ -n "$members" ] || members=$group
-    count=$(echo "$members" | wc -l | tr -d ' ')
-    echo
-    echo "=== $group ($count) ==="
     while read -r test; do
         [ -n "$test" ] || continue
-        out=$DIR/$test.json
+        MEMBERS+=("$group	$test")
+    done <<< "$members"
+done
+
+last_group=
+for entry in "${MEMBERS[@]}"; do
+    group=${entry%%	*}
+    test=${entry#*	}
+    if [ "$group" != "$last_group" ]; then
+        echo
+        echo "=== $group ==="
+        last_group=$group
+    fi
+    for engine in "${ENGINES[@]}"; do
+        out=${DIRS[$engine]}/$test.json
         if [ -f "$out" ] && [ "$FORCE" != 1 ]; then
-            printf '%-32s %s\n' "$test" "cached: $(sed 's/.*"status":"\([A-Z]*\)".*/\1/' "$out")"
+            printf '%-30s %-10s %s\n' "$test" "$engine" "cached: $(sed 's/.*"status":"\([A-Z]*\)".*/\1/' "$out")"
             continue
         fi
-        run_one "$ENGINE" "$test" "$out"
+        run_one "$engine" "$test" "$out"
         status=$(sed 's/.*"status":"\([A-Z]*\)".*/\1/' "$out")
         score=$(sed 's/.*"score":\([^,]*\).*/\1/' "$out")
         secs=$(sed 's/.*"seconds":\([^,]*\).*/\1/' "$out")
         note=$(sed 's/.*"note":"\([^"]*\)".*/\1/' "$out")
-        printf '%-32s %-8s %5ss %s\n' "$test" "$status" "$secs" "${score#null}${note}"
-    done <<< "$members"
+        printf '%-30s %-10s %-8s %5ss %s\n' "$test" "$engine" "$status" "$secs" "${score#null}${note}"
+    done
 done
 
 echo
-echo "done. bench/run.sh --status $ENGINE for a summary."
+echo "done. bench/run.sh --status ${ENGINES[0]} for a summary."

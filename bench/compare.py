@@ -25,8 +25,9 @@ from collections import defaultdict
 
 
 def load(cache_dir):
-    """engine -> stamp -> {benchmark: (status, score)}"""
+    """(engine -> stamp -> {benchmark: (status, score)}, stamp -> newest mtime)"""
     runs = defaultdict(dict)
+    written = {}
     for entry in sorted(os.listdir(cache_dir)):
         path = os.path.join(cache_dir, entry)
         if not os.path.isdir(path):
@@ -39,12 +40,20 @@ def load(cache_dir):
         for name in sorted(os.listdir(path)):
             if not name.endswith(".json"):
                 continue
-            with open(os.path.join(path, name)) as f:
-                r = json.load(f)
+            try:
+                with open(os.path.join(path, name)) as f:
+                    r = json.load(f)
+            except ValueError as e:
+                # A result whose note did not survive being pasted into JSON.
+                # It is one benchmark's verdict, so say which and carry on; the
+                # alternative is that one bad note hides every other engine.
+                print(f"skipping {entry}/{name}: {e}", file=sys.stderr)
+                continue
             results[r["benchmark"]] = (r["status"], r["score"])
         if results:
             runs[engine][stamp] = results
-    return runs
+            written[stamp] = max(written.get(stamp, 0), os.path.getmtime(path))
+    return runs, written
 
 
 def geomean(values):
@@ -56,16 +65,21 @@ def main():
         sys.exit(__doc__)
     cache_dir = sys.argv[1]
     wanted = sys.argv[2:]
-    runs = load(cache_dir)
+    runs, written = load(cache_dir)
 
-    # One stamp, chosen as the one the most engines share. Anything else is a
-    # measurement of a different harness and is reported as skipped rather than
-    # quietly folded in.
+    # One stamp, chosen as the one the most engines share and, where several are
+    # tied, the one written last. The tiebreak is not cosmetic: a harness fix
+    # leaves behind a stamp that every engine ran under and that one engine ran
+    # under wrongly, which is exactly a tie, and sorting on the hash would pick
+    # between them by an accident of hexadecimal.
+    #
+    # Anything not on the chosen stamp is a measurement of a different harness
+    # and is reported as skipped rather than quietly folded in.
     counts = defaultdict(int)
     for stamps in runs.values():
         for stamp in stamps:
             counts[stamp] += 1
-    stamp = max(counts, key=lambda s: (counts[s], s))
+    stamp = max(counts, key=lambda s: (counts[s], written[s]))
 
     engines = {}
     for engine, stamps in runs.items():

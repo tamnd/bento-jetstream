@@ -23,7 +23,7 @@
 #     bench/run.sh --list
 #     bench/run.sh --status <engine> [group]
 #
-# Engines: bento, bento-aot, jsc, d8, sm, node, bun
+# Engines: bento, bento-aot, jsc, d8, sm, qjs, node, bun
 # Groups:  a suite tag (octane, sunspider, wasm, ...), a benchmark name, or
 #          "default" for the default set. With no group it runs the default set.
 #
@@ -47,6 +47,12 @@ ITER=${JS_ITER:-5}
 WORST=${JS_WORST:-2}
 LIMIT=${JS_TIMEOUT:-300}
 FORCE=${JS_FORCE:-0}
+# QuickJS defaults to a stack an order of magnitude smaller than the JIT shells
+# and several benchmarks recurse past it, so it is raised here rather than left
+# to report a stack overflow that is the shell's default and not the engine's
+# limit. It is not part of the cache key: it bounds what runs, not what is
+# measured, and a benchmark that needs more than this fails either way.
+QJS_STACK_KB=${JS_QJS_STACK_KB:-65536}
 MODE="i${ITER}w${WORST}"
 HOST=$(hostname -s 2>/dev/null || hostname)
 
@@ -85,6 +91,7 @@ engine_stamp() {
         d8) jsvu_version v8 d8 ;;
         sm) jsvu_version spidermonkey js ;;
         jsc) jsvu_version javascriptcore jsc ;;
+        qjs) jsvu_version quickjs qjs ;;
         *) die "unknown engine: $1" ;;
     esac
 }
@@ -101,7 +108,7 @@ engine_stamp() {
 # results, which is the one failure mode a cache must not have.
 harness_stamp() {
     hash_of "$ROOT/JetStreamDriver.js" "$ROOT/bento-cli.js" "$ROOT/cli.js" \
-        "$ROOT/utils/shell-config.js" "$ROOT/utils/params.js"
+        "$ROOT/utils/shell-config.js" "$ROOT/utils/params.js" "$ROOT/utils/quickjs-shim.js"
 }
 
 # The benchmark list for a group. A tag goes through the driver's own selection so
@@ -132,6 +139,14 @@ run_one() {
         # rejects it as an unknown flag.
         sm)    cmd=(js "$ROOT/cli.js" "${flags[@]}" "$test") ;;
         jsc)   cmd=(jsc "$ROOT/cli.js" -- "${flags[@]}" "$test") ;;
+        # --std is what makes the std and os modules reachable as globals, and
+        # the shim is written against them; without it the shim throws on its
+        # first line and nothing else runs. -C forces classic-script parsing so
+        # a benchmark that happens to contain `import` in a string is not
+        # autodetected as a module. No -- here: qjs stops reading its own flags
+        # at the first non-option argument, which is cli.js.
+        qjs)   cmd=(qjs --std --stack-size "$QJS_STACK_KB" -I "$ROOT/utils/quickjs-shim.js" \
+                   -C "$ROOT/cli.js" "${flags[@]}" "$test") ;;
         bento-aot) run_one_aot "$test" "$out"; return ;;
         *) die "unknown engine: $engine" ;;
     esac
